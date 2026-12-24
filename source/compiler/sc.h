@@ -152,6 +152,7 @@ typedef struct s_symbol {
   int lnumber;          /* line number (in the current source file) for the declaration */
   struct s_symbol **refer;  /* referrer list, functions that "use" this symbol */
   int numrefers;        /* number of entries in the referrer list */
+  int lastrefer;        /* index of the referrer that was found or added last */
   char *documentation;  /* optional documentation string */
 } symbol;
 
@@ -740,10 +741,11 @@ SC_FUNC void lexclr(int clreol);
 SC_FUNC void recstart(void);
 SC_FUNC void recstop(void);
 SC_FUNC int matchtoken(int token);
+SC_FUNC int matchliteral(cell *val,int *tag);
 SC_FUNC int tokeninfo(cell *val,char **str);
 SC_FUNC int needtoken(int token);
 SC_FUNC void litadd(cell value);
-SC_FUNC void litinsert(cell value,int pos);
+SC_FUNC void litinsert(cell value,int pos,int count);
 SC_FUNC int alphanum(char c);
 SC_FUNC int ishex(char c);
 SC_FUNC void clear_symbol_indexes(void);

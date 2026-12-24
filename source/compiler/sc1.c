@@ -100,8 +100,8 @@ static cell needsub(int *tag,constvalue_root **enumroot);
 static void initials(int ident,int tag,cell *size,int dim[],int numdim,
                      constvalue_root *enumroot,int *explicit_init);
 static cell initarray(int ident,int tag,int dim[],int numdim,int cur,
-                      int startlit,int counteddim[],constvalue_root *lastdim,
-                      constvalue_root *enumroot,int *errorfound);
+                      int counteddim[],constvalue_root *lastdim,
+                      constvalue_root *enumroot,int *errorfound,int *numvectors);
 static cell initvector(int ident,int tag,cell size,int startlit,int fillzero,
                        constvalue_root *enumroot,int *errorfound);
 static cell init(int ident,int *tag,int *errorfound);
@@ -1937,20 +1937,19 @@ static void dumplits(void)
       outval(count,TRUE);
       i+=count;
     } else {
+      char line[16*(sizeof(cell)*2+1)+2];       /* row_len values and "\n\0" */
+      int len=0;
       defstorage();
-      j=row_len;       /* 16 values per line */
-      while (j && i<litidx){
-        outval(litq[i],FALSE);
-        stgwrite(" ");
-        i++;
-        j--;
-        if (j==0 || i>=litidx)
-          stgwrite("\n");         /* force a newline after 10 dumps */
-        /* Note: stgwrite() buffers a line until it is complete. It recognizes
-         * the end of line as a sequence of "\n\0", so something like "\n\t"
-         * so should not be passed to stgwrite().
-         */
-      } /* while */
+      for (j=0; j<row_len && i<litidx; j++,i++) {
+        const char *str=itoh(litq[i]);
+        while (*str!='\0')
+          line[len++]=*str++;
+        line[len++]=' ';
+      } /* for */
+      line[len++]='\n';         /* force a newline after 16 dumps */
+      line[len]='\0';
+      assert(len<(int)sizeof line);
+      stgwrite(line);
     } /* if */
   } /* while */
 }
@@ -2725,6 +2724,7 @@ static void initials(int ident,int tag,cell *size,int dim[],int numdim,
       int idx;
       constvalue_root lastdim = { NULL, NULL};     /* sizes of the final dimension */
       int skipdim=0;
+      int numvectors=0;         /* cells to add to the indirection tables */
 
       /* check if size specified for all dimensions */
       for (idx=0; idx<numdim; idx++)
@@ -2742,7 +2742,8 @@ static void initials(int ident,int tag,cell *size,int dim[],int numdim,
         litadd(0);
       /* now initialize the sub-arrays */
       memset(counteddim,0,sizeof counteddim);
-      initarray(ident,tag,dim,numdim,0,curlit,counteddim,&lastdim,enumroot,&errorfound);
+      initarray(ident,tag,dim,numdim,0,counteddim,&lastdim,enumroot,&errorfound,&numvectors);
+      litinsert(0,curlit,numvectors);
       /* check the specified array dimensions with the initialler counts */
       for (idx=0; idx<numdim-1; idx++) {
         if (dim[idx]==0) {
@@ -2787,8 +2788,8 @@ static void initials(int ident,int tag,cell *size,int dim[],int numdim,
 }
 
 static cell initarray(int ident,int tag,int dim[],int numdim,int cur,
-                      int startlit,int counteddim[],constvalue_root *lastdim,
-                      constvalue_root *enumroot,int *errorfound)
+                      int counteddim[],constvalue_root *lastdim,
+                      constvalue_root *enumroot,int *errorfound,int *numvectors)
 {
   cell dsize,totalsize;
   int idx,idx_ellips,vidx,do_insert;
@@ -2797,7 +2798,7 @@ static cell initarray(int ident,int tag,int dim[],int numdim,int cur,
   int prev1_idx=-1,prev2_idx=-1;
 
   assert(cur>=0 && cur<numdim);
-  assert(startlit>=0);
+  assert(numvectors!=NULL);
   assert(cur+2<=numdim);        /* there must be 2 dimensions or more to do */
   assert(errorfound!=NULL && *errorfound==FALSE);
   totalsize=0;
@@ -2814,18 +2815,18 @@ static cell initarray(int ident,int tag,int dim[],int numdim,int cur,
      * this table needs to be expanded and updated.
      * In the current design, the indirection vectors for a multi-dimensional
      * array are adjusted after parsing all initiallers. Hence, it is only
-     * necessary at this point to reserve space for an extra cell in the
-     * indirection vector.
+     * necessary at this point to count the extra cells in the indirection
+     * vector; initials() inserts them all at once.
      */
     if (do_insert) {
-      litinsert(0,startlit);
+      *numvectors+=1;
     } else if (idx>=dim[cur]) {
       error(18);                /* initialization data exceeds array size */
       break;
     } /* if */
     if (cur+2<numdim) {
-      dsize=initarray(ident,tag,dim,numdim,cur+1,startlit,counteddim,
-                      lastdim,enumroot,errorfound);
+      dsize=initarray(ident,tag,dim,numdim,cur+1,counteddim,
+                      lastdim,enumroot,errorfound,numvectors);
     } else {
       curlit=litidx;
       if (matchtoken(tELLIPS)!=0) {
@@ -2843,6 +2844,8 @@ static cell initarray(int ident,int tag,int dim[],int numdim,int cur,
             append_constval(lastdim,itoh(idx),dsize,0);
           } /* for */
           idx--;
+          if (do_insert)
+            *numvectors+=idx_ellips-2;  /* one was already counted above */
         } else
           error(41);            /* invalid ellipsis, array size unknown */
       } else {
@@ -2990,7 +2993,7 @@ static cell init(int ident,int *tag,int *errorfound)
       litidx=1;         /* reset literal queue */
     } /* if */
     *tag=0;
-  } else if (constexpr(&i,tag,NULL)){
+  } else if (matchliteral(&i,tag) || constexpr(&i,tag,NULL)){
     litadd(i);          /* store expression result in literal table */
   } else {
     if (errorfound!=NULL)
@@ -6518,6 +6521,7 @@ static int doswitch(void)
   char *str;
   constvalue_root caselist = { NULL, NULL};   /* case list starts empty */
   constvalue *cse,*csp,*newval;
+  constvalue *lastcase=NULL;    /* the case label that was inserted last */
   char labelname[sNAMEMAX+1];
   symstate *assignments=NULL;
   short save_allowtags;
@@ -6591,9 +6595,11 @@ static int doswitch(void)
          * that advanced abstract machines can sift the case table with a
          * binary search). Check for duplicate case values at the same time.
          */
-        for (csp=NULL, cse=caselist.first;
-             cse!=NULL && cse->value<val;
-             csp=cse, cse=cse->next)
+        if (lastcase!=NULL && lastcase->value<val)
+          csp=lastcase, cse=lastcase->next;     /* no need to start at the first */
+        else
+          csp=NULL, cse=caselist.first;
+        for ( ; cse!=NULL && cse->value<val; csp=cse, cse=cse->next)
           /* nothing */;
         if (cse!=NULL && cse->value==val)
           error(40,val);                /* duplicate "case" label */
@@ -6608,6 +6614,7 @@ static int doswitch(void)
         newval=insert_constval(csp,cse,itoh(lbl_case),val,0);
         if (csp==NULL)
           caselist.first=newval;
+        lastcase=newval;
         if (matchtoken(tDBLDOT)) {
           cell end;
           constexpr(&end,&csetag,NULL);
@@ -6618,14 +6625,14 @@ static int doswitch(void)
           while (++val<=end) {
             casecount++;
             /* find the new insertion point */
-            for (csp=NULL, cse=caselist.first;
+            for (csp=lastcase, cse=lastcase->next;
                  cse!=NULL && cse->value<val;
                  csp=cse, cse=cse->next)
               /* nothing */;
             if (cse!=NULL && cse->value==val)
               error(40,val);            /* duplicate "case" label */
             assert(csp==NULL || csp->next==cse);
-            insert_constval(csp,cse,itoh(lbl_case),val,0);
+            lastcase=insert_constval(csp,cse,itoh(lbl_case),val,0);
           } /* while */
         } /* if */
       } while (matchtoken(','));
